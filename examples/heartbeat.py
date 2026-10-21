@@ -43,6 +43,7 @@ import os
 import random
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -50,12 +51,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from blindrange import Owner  # noqa: E402
 
 STOP = False
+# What the main thread is doing, and since when. The watchdog reads these
+# from its own thread, because the main thread is exactly the one that can
+# be stuck: on 2026-10-21 a cycle sat in a network call for two hours,
+# printing only ConnectionErrors, and the stop that followed waited out the
+# full 900s TimeoutStopSec and ended in SIGKILL anyway.
+PHASE = "idle"
+CYCLE_STARTED = None
 
 
 def _stop(*_):
     global STOP
     STOP = True
-    print("  finishing the current cycle, then stopping", flush=True)
+    if PHASE == "compact":
+        print("  compaction in flight: finishing it, then stopping", flush=True)
+    else:
+        print(f"  stopping (in {PHASE})", flush=True)
+
+
+def _watchdog(deadline):
+    """Leave promptly when stopped, and leave loudly when a cycle hangs.
+
+    Only compaction is worth waiting for — that is what TimeoutStopSec=900
+    protects. Insert, count and delete are safe to abandon: the next cycle
+    counts and deletes whatever is there, and an abandoned insert costs at
+    most one cycle of rows. Waiting for them made a two-hour hang look like
+    a fifteen-minute shutdown.
+
+    The deadline catches the hang itself. A cycle past it exits non-zero
+    and systemd (Restart=always) starts a fresh process, so a wedge costs
+    one deadline instead of silently lasting until someone looks. Even in
+    compaction: an epoch left unsealed is resumed on the next start.
+    os._exit, because the stuck main thread can't be unwound from here.
+    """
+    while True:
+        time.sleep(1)
+        if STOP and PHASE not in ("idle", "compact"):
+            print(f"  stopped mid-cycle (in {PHASE})", flush=True)
+            os._exit(0)
+        started = CYCLE_STARTED
+        if deadline and started and time.time() - started > deadline:
+            print(f"  cycle stuck in {PHASE} for "
+                  f"{time.time() - started:.0f}s, past the {deadline:.0f}s "
+                  f"deadline — exiting so a fresh process takes over",
+                  file=sys.stderr, flush=True)
+            os._exit(1)
 
 
 def cycle(owner, n, field="ts", compact=False, insert=True,
@@ -69,10 +109,12 @@ def cycle(owner, n, field="ts", compact=False, insert=True,
     back on the next sweep, so amortising it keeps the traffic steady and
     the storage curve still flat.
     """
+    global PHASE
     rng = random.Random()
     t = {}
     t["insert"] = 0.0
     if insert:
+        PHASE = "insert"
         rows = [{"ts": rng.randrange(2_592_000),
                  "m": f"hb {rng.randrange(1 << 30)}"} for _ in range(n)]
         t0 = time.time()
@@ -83,10 +125,12 @@ def cycle(owner, n, field="ts", compact=False, insert=True,
     # Full range, so the number logged is meaningful every time. A random
     # window looked fine and quietly reported "0 matched", which reads as a
     # broken read path rather than an unlucky range.
+    PHASE = "count"
     t0 = time.time()
     t["matched"] = owner.count(field, 0, (1 << 22) - 1)
     t["query"] = time.time() - t0
 
+    PHASE = "delete"
     t0 = time.time()
     rids = [r["_rid"] for r in owner.query_stream(
         [{"field": field, "lo": 0, "hi": (1 << 22) - 1}],
@@ -99,6 +143,7 @@ def cycle(owner, n, field="ts", compact=False, insert=True,
     # this would be a slow storage leak dressed up as a heartbeat.
     t["compact"] = 0.0
     if compact:
+        PHASE = "compact"
         t0 = time.time()
         owner.compact()
         t["compact"] = time.time() - t0
@@ -126,10 +171,19 @@ def main():
     ap.add_argument("--pause", type=float, default=30.0,
                     help="seconds between cycles")
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--cycle-deadline", type=float, default=1800.0,
+                    help="seconds a cycle may run before the process exits "
+                         "for a fresh start (0 = never). Twice the slowest "
+                         "compaction seen (801s)")
     a = ap.parse_args()
 
+    global PHASE, CYCLE_STARTED
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    threading.Thread(target=_watchdog, args=(a.cycle_deadline,),
+                     daemon=True).start()
+
+    PHASE = "startup"
 
     schema = {"ts": {"type": "int", "bits": 22, "leaf_width": 4096}}
     if a.shards > 1:
@@ -149,6 +203,7 @@ def main():
                              bootstrap=[a.bootstrap], network_secret=a.secret)
     if a.account:
         owner.configure_tokens(a.issuer, a.account)
+    PHASE = "idle"
 
     print(f"heartbeat: {a.records:,} records per cycle, {a.pause}s pause — "
           f"SYNTHETIC traffic, label it as such wherever it is shown",
@@ -176,10 +231,12 @@ def main():
                   f"…", flush=True)
             if not draining:
                 backlog += a.records
+            CYCLE_STARTED = time.time()
             t = cycle(owner, a.records, compact=due, insert=not draining,
                       drain_limit=a.records * 5 if draining else None)
             backlog = 0
             cycles += 1
+            CYCLE_STARTED, PHASE = None, "idle"
             print(f"  cycle {cycles}: insert {t['insert']:.0f}s "
                   f"({a.records / max(t['insert'], 1e-9):,.0f}/s) · "
                   f"count {t['query']:.1f}s ({t['matched']:,} matched) · "
@@ -199,11 +256,14 @@ def main():
                 # same way forever.
                 try:
                     print("  resuming the abandoned compaction…", flush=True)
+                    PHASE = "compact"
                     owner.compact(resume=True)
                 except Exception as e2:
                     print(f"  resume failed too: {type(e2).__name__}: "
                           f"{str(e2)[:120]}", file=sys.stderr, flush=True)
+            CYCLE_STARTED, PHASE = None, "backoff"
             time.sleep(min(a.pause * 4, 300))
+            PHASE = "idle"
             continue
         if a.once:
             break
