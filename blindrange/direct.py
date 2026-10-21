@@ -386,6 +386,15 @@ class Dialer:
             await asyncio.wait_for(proto.wait_connected(), timeout)
             return DirectPath(self, cm, proto)
         except Exception:
+            # aioquic awaits its connected-waiter through asyncio.shield, so
+            # our timeout leaves that future alive, and closing the
+            # connection below sets a bare ConnectionError on it that no one
+            # reads. Every failed dial printed "Future exception was never
+            # retrieved" — ~100 an hour on the public heartbeat, burying the
+            # lines that mattered. Claim it before the close fails it.
+            waiter = getattr(proto, "_connected_waiter", None)
+            if waiter is not None:
+                _fire(waiter, "dial")
             try:
                 await cm.__aexit__(None, None, None)
             except Exception:
