@@ -96,31 +96,38 @@ def _prefetch(make_stream, depth=PREFETCH_DEPTH):
     q = queue.Queue(maxsize=depth)
     halt = threading.Event()
 
+    def hand_over(item):
+        """Block until the reader takes it, or until the reader has gone.
+
+        The end marker and the error get exactly the same patience as
+        rows. They used to get one second, and an unordered merge reads
+        shards round robin, so a full queue waits for as long as the
+        reader is stuck on another shard's round trip. A dropped error
+        made the query silently short; a dropped end marker left the
+        reader on an empty queue forever. That is how the public heartbeat
+        sat in one cycle for two hours at zero CPU on 2026-10-21.
+        """
+        while not halt.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def run():
         gen = make_stream()
         try:
             for item in gen:
-                while not halt.is_set():
-                    try:
-                        q.put(item, timeout=0.2)
-                        break
-                    except queue.Full:
-                        continue
-                if halt.is_set():
+                if not hand_over(item):
                     break
         except BaseException as e:                  # carry it to the reader
-            try:
-                q.put(e, timeout=1)
-            except queue.Full:
-                pass
+            hand_over(e)
         finally:
             close = getattr(gen, "close", None)
             if close:
                 close()
-            try:
-                q.put(_DONE, timeout=1)
-            except queue.Full:
-                pass
+            hand_over(_DONE)
 
     t = threading.Thread(target=run, daemon=True)
     t.start()
