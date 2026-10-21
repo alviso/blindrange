@@ -39,6 +39,7 @@ its size.
   python3 examples/heartbeat.py --records 2000 --once
 """
 import argparse
+import faulthandler
 import os
 import random
 import signal
@@ -95,6 +96,9 @@ def _watchdog(deadline):
                   f"{time.time() - started:.0f}s, past the {deadline:.0f}s "
                   f"deadline — exiting so a fresh process takes over",
                   file=sys.stderr, flush=True)
+            # Where it was stuck, before the evidence dies with the process.
+            # The 2026-10-21 hang left nothing to read but its silence.
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
             os._exit(1)
 
 

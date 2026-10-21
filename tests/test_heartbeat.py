@@ -74,7 +74,11 @@ class TestHeartbeatStop(unittest.TestCase):
         """Non-zero, so the hang is visible and systemd starts a fresh one."""
         self.p = spawn("count", deadline=5, age=10)
         self.assertEqual(self.p.wait(timeout=5), 1)
-        self.assertIn("past the 5s deadline", self.p.stderr.read())
+        err = self.p.stderr.read()
+        self.assertIn("past the 5s deadline", err)
+        # ...and says where it was stuck: the main thread's frame is in it
+        self.assertIn("most recent call first", err)
+        self.assertIn("wait", err)
 
     def test_a_cycle_inside_its_deadline_keeps_running(self):
         self.p = spawn("compact", deadline=60, age=10)
